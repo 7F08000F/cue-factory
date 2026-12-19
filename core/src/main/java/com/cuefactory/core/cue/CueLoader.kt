@@ -23,6 +23,9 @@ class CueLoader(
         return LoadResult(parse = parse, probe = probe)
     }
 
+    fun loadDecodedText(text: String, sourceCharset: String? = null): CueParseResult =
+        parser.parseText(text, sourceCharset)
+
     fun loadWithCharset(
         bytes: ByteArray,
         charset: Charset,

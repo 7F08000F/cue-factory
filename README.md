@@ -29,12 +29,12 @@ CD 扇区 CUE 常见切点是 588 samples（44.1 kHz），而 FLAC 常见 block 
 | 专用 CD 工具 | [CUETools](http://cue.tools/wiki/CUETools) | 视流程 | CD 语境 | 基本限 16-bit / 44.1 kHz stereo |
 | **Hybrid（本项目）** | 首尾残帧重编码 + 中间帧拷贝 | **仅边界** | **是** | 速度与精确的折中 |
 
-本应用默认策略：
+本应用**仅支持 Hybrid 策略**，不提供模式切换。以下名称是内部执行方法，不是用户可选模式：
 
 ```text
 CUE 两端都在 frame 边界  → FrameCopy（压缩帧拷贝 + 重写帧号/STREAMINFO）
 CUE 不对齐（常见）      → HybridBoundary（只重编码首尾残帧，中间帧原样拷贝）
-Hybrid 失败             → 整轨 LosslessReencode（ffmpeg atrim，仍无损）
+索引不可用 / Hybrid 编码失败 → 内部 LosslessReencode 兜底（精确区间，仍无损）
 ```
 
 补充结论（实现时踩过的坑）：
@@ -53,8 +53,8 @@ Hybrid 失败             → 整轨 LosslessReencode（ffmpeg atrim，仍无损
 
 ## Build
 
-**仅在 Termux（Android aarch64）上验证过可构建。**  
-其他平台（桌面 Linux / macOS / Windows / Android Studio 等）**未测试**，请自行探索环境与依赖。
+已在 Termux（Android aarch64）以及 Android 上的 Ubuntu aarch64/proot 环境验证 Debug 构建。
+其他平台（桌面 Linux / macOS / Windows / Android Studio 等）未测试；主机 JVM 测试不等于 Android 真机运行验证。
 
 ```bash
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$HOME/Android/sdk}"

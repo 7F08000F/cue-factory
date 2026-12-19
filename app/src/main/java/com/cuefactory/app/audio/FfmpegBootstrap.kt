@@ -3,6 +3,7 @@ package com.cuefactory.app.audio
 import android.content.Context
 import android.os.Build
 import com.cuefactory.app.util.AppLog
+import com.cuefactory.core.process.BoundedProcessRunner
 import java.io.File
 
 /**
@@ -75,19 +76,16 @@ object FfmpegBootstrap {
     /** null on success, otherwise a bounded diagnostic. */
     private fun probe(launch: List<String>, libraryPath: String): String? {
         return try {
-            val process = ProcessBuilder(launch + "-version")
+            val builder = ProcessBuilder(launch + "-version")
                 .directory(File(libraryPath))
-                .redirectErrorStream(true)
-                .apply {
-                    environment()["LD_LIBRARY_PATH"] = libraryPath
-                }
-                .start()
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            val exit = process.waitFor()
-            if (exit == 0 && output.contains("ffmpeg version")) {
-                null
-            } else {
-                output.lineSequence().firstOrNull()?.take(400) ?: "exit $exit"
+                .apply { environment()["LD_LIBRARY_PATH"] = libraryPath }
+            val result = BoundedProcessRunner.run(builder, timeoutSeconds = 10)
+            when {
+                result.cancelled -> "ffmpeg self-test cancelled"
+                result.timedOut -> "ffmpeg self-test timeout"
+                result.exitCode == 0 && result.output.contains("ffmpeg version") -> null
+                else -> result.output.lineSequence().firstOrNull()?.take(400)
+                    ?.ifBlank { "exit ${result.exitCode}" } ?: "exit ${result.exitCode}"
             }
         } catch (e: Exception) {
             e.message ?: e.javaClass.simpleName

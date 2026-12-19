@@ -1,5 +1,6 @@
 package com.cuefactory.core.audio
 
+import com.cuefactory.core.cue.SplitCueValidation
 import com.cuefactory.core.model.CueSheet
 import com.cuefactory.core.model.CueTrack
 import com.cuefactory.core.model.SampleRange
@@ -7,8 +8,8 @@ import com.cuefactory.core.model.SampleRange
 /**
  * Computes per-track sample ranges from a CUE sheet.
  *
- * Policy (MVP): track start = INDEX 01 (or first index); track end = next track start
- * (or totalSamples). Pregap (INDEX 00) is not merged into the previous track file.
+ * Boundaries use INDEX 01 and the next track's INDEX 01 (or source EOF).
+ * The first track's pre-start samples are not exported separately. INDEX 00 does not change boundaries.
  */
 object TrackRangeCalculator {
 
@@ -23,30 +24,22 @@ object TrackRangeCalculator {
         totalSamples: Long,
         sampleRate: Int = 44_100,
     ): List<TrackRange> {
-        require(totalSamples >= 0)
-        require(sampleRate > 0)
-        val tracks = sheet.allTracks
-        if (tracks.isEmpty()) return emptyList()
-
+        require(totalSamples > 0) { "Source FLAC has no known positive sample count" }
+        require(sampleRate > 0) { "Invalid source sample rate: $sampleRate" }
+        val tracks = SplitCueValidation.tracks(sheet)
         val starts = tracks.map { track ->
-            val idx = track.startIndex()
-                ?: error("Track ${track.number} has no INDEX")
-            idx.time.toSamples(sampleRate)
-        }
-
-        return tracks.mapIndexed { i, track ->
-            val start = starts[i].coerceIn(0L, totalSamples)
-            val end = if (i + 1 < starts.size) {
-                starts[i + 1].coerceIn(0L, totalSamples)
-            } else {
-                totalSamples
+            for (index in track.indexes) {
+                require(index.time.toSamples(sampleRate) in 0 until totalSamples) {
+                    "Track ${track.number} INDEX ${index.number} is outside the source ($totalSamples samples)"
+                }
             }
-            val safeEnd = end.coerceAtLeast(start)
-            TrackRange(
-                track = track,
-                trackIndex = i,
-                range = SampleRange(startSample = start, endSample = safeEnd),
-            )
+            track.index(1)!!.time.toSamples(sampleRate)
+        }
+        return tracks.mapIndexed { i, track ->
+            val start = starts[i]
+            val end = starts.getOrElse(i + 1) { totalSamples }
+            require(start < end) { "Track ${track.number} has an empty or reversed sample range" }
+            TrackRange(track, i, SampleRange(start, end))
         }
     }
 }

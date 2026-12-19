@@ -59,6 +59,14 @@ sealed interface SplitOutcome {
         val range: SampleRange,
     ) : SplitOutcome
 
+    /** Existing destination was intentionally left unchanged; no audio was written or verified. */
+    data class Skipped(
+        val trackIndex: Int,
+        val trackNumber: Int,
+        val outputPath: String,
+        val message: String = "existing file skipped",
+    ) : SplitOutcome
+
     data class Failure(
         val trackIndex: Int,
         val trackNumber: Int?,
@@ -77,6 +85,14 @@ data class AlbumSplitResult(
     val failures: List<SplitOutcome.Failure>
         get() = outcomes.filterIsInstance<SplitOutcome.Failure>()
 
-    val isFullSuccess: Boolean
+    val skipped: List<SplitOutcome.Skipped>
+        get() = outcomes.filterIsInstance<SplitOutcome.Skipped>()
+
+    /** All requests handled without failure, including intentional skips. */
+    val isComplete: Boolean
         get() = outcomes.isNotEmpty() && failures.isEmpty()
+
+    /** Every requested track was actually written and verified. */
+    val isFullSuccess: Boolean
+        get() = outcomes.isNotEmpty() && successes.size == outcomes.size
 }

@@ -51,4 +51,5 @@ data class MatchReport(
     val matched: List<MatchedAlbum> = emptyList(),
     val ambiguous: List<AmbiguousMatch> = emptyList(),
     val unmatched: List<UnmatchedAudio> = emptyList(),
+    val cueErrors: List<String> = emptyList(),
 )

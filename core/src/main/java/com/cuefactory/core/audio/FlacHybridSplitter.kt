@@ -1,5 +1,6 @@
 package com.cuefactory.core.audio
 
+import com.cuefactory.core.model.FileConflictPolicy
 import com.cuefactory.core.model.SampleRange
 import com.cuefactory.core.model.SplitError
 import com.cuefactory.core.model.SplitMethod
@@ -26,6 +27,8 @@ class FlacHybridSplitter(
         val outputFile: File,
         val sampleRate: Int,
         val metadata: Map<String, String> = emptyMap(),
+        val conflictPolicy: FileConflictPolicy = FileConflictPolicy.Skip,
+        val cancelled: () -> Boolean = { false },
     )
 
     fun split(
@@ -33,10 +36,22 @@ class FlacHybridSplitter(
         request: TrackRequest,
         prebuiltIndex: FlacFrameIndex.Index? = null,
     ): SplitOutcome {
+        if (!sourceFlac.isFile) return fail(request, SplitError.IoError, "Source missing: ${sourceFlac.path}")
+        if (request.range.lengthSamples <= 0L) return fail(request, SplitError.InvalidRange, "empty range")
+        return SplitOutput.write(sourceFlac, request.outputFile, request.conflictPolicy,
+            request.cancelled, request.trackIndex, request.trackNumber) { staged ->
+            encode(sourceFlac, request.copy(outputFile = staged, conflictPolicy = FileConflictPolicy.Overwrite), prebuiltIndex)
+        }
+    }
+
+    private fun encode(
+        sourceFlac: File,
+        request: TrackRequest,
+        prebuiltIndex: FlacFrameIndex.Index? = null,
+    ): SplitOutcome {
         if (!sourceFlac.isFile) {
             return fail(request, SplitError.IoError, "Source missing: ${sourceFlac.path}")
         }
-        request.outputFile.parentFile?.mkdirs()
 
         return try {
             val index = prebuiltIndex ?: indexBuilder.build(sourceFlac)
@@ -57,6 +72,8 @@ class FlacHybridSplitter(
                         outputFile = request.outputFile,
                         sampleRate = request.sampleRate,
                         metadata = request.metadata,
+                        conflictPolicy = FileConflictPolicy.Overwrite,
+                        cancelled = request.cancelled,
                     ),
                     prebuiltIndex = index,
                 )
@@ -80,6 +97,8 @@ class FlacHybridSplitter(
                         outputFile = request.outputFile,
                         sampleRate = request.sampleRate,
                         metadata = request.metadata,
+                        conflictPolicy = FileConflictPolicy.Overwrite,
+                        cancelled = request.cancelled,
                     ),
                 )
             }
@@ -93,21 +112,36 @@ class FlacHybridSplitter(
                 var leadFile: File? = null
                 var trailFile: File? = null
 
-                plan.leading?.let { lead ->
-                    val f = File(workDir, "lead.flac")
-                    val r = reencodeEdge(sourceFlac, request, lead, f, index)
-                    if (r !is SplitOutcome.Success) return r
-                    leadFile = f
-                }
-                plan.trailing?.let { trail ->
-                    val f = File(workDir, "trail.flac")
-                    val r = reencodeEdge(sourceFlac, request, trail, f, index)
-                    if (r !is SplitOutcome.Success) return r
-                    trailFile = f
+                // Both edges share ONE ffmpeg process: same input source, two sample ranges, two
+                // outputs. PCM is identical to two separate invocations; spawn cost is paid once.
+                val edges = mutableListOf<SampleRange>()
+                if (plan.leading != null) edges += plan.leading
+                if (plan.trailing != null) edges += plan.trailing
+                if (edges.isNotEmpty()) {
+                    val edgeFiles = edges.mapIndexed { i, _ ->
+                        File(workDir, if (i == 0 && plan.leading != null) "lead.flac" else "trail.flac")
+                    }
+                    val edgeRequests = edges.mapIndexed { i, range ->
+                        FfmpegFlacSplitter.TrackRequest(
+                            trackIndex = request.trackIndex,
+                            trackNumber = request.trackNumber,
+                            range = range,
+                            outputFile = edgeFiles[i],
+                            sampleRate = request.sampleRate,
+                            metadata = emptyMap(),
+                            conflictPolicy = FileConflictPolicy.Overwrite,
+                            cancelled = request.cancelled,
+                        )
+                    }
+                    val windows = edges.map { coveringFrames(index, it) }
+                    val outcomes = reencoder.splitLosslessBatch(sourceFlac, edgeRequests, windows)
+                    for ((i, outcome) in outcomes.withIndex()) {
+                        if (outcome !is SplitOutcome.Success) return outcome
+                        if (i == 0 && plan.leading != null) leadFile = edgeFiles[i] else trailFile = edgeFiles[i]
+                    }
                 }
 
-                val tmp = File(request.outputFile.parentFile, request.outputFile.name + ".partial")
-                if (tmp.exists()) tmp.delete()
+                val tmp = request.outputFile
                 stitchHybrid(
                     sourceFlac = sourceFlac,
                     streamInfo = index.streamInfo,
@@ -129,17 +163,13 @@ class FlacHybridSplitter(
                     )
                 }
                 if (written.sampleRate != index.streamInfo.sampleRate ||
-                    written.bitsPerSample != index.streamInfo.bitsPerSample
+                    written.bitsPerSample != index.streamInfo.bitsPerSample ||
+                    written.channels != index.streamInfo.channels
                 ) {
                     tmp.delete()
                     return fail(request, SplitError.EncoderError, "Hybrid stream params mismatch")
                 }
 
-                if (request.outputFile.exists()) request.outputFile.delete()
-                if (!tmp.renameTo(request.outputFile)) {
-                    tmp.copyTo(request.outputFile, overwrite = true)
-                    tmp.delete()
-                }
 
                 SplitOutcome.Success(
                     trackIndex = request.trackIndex,
@@ -153,9 +183,7 @@ class FlacHybridSplitter(
                 workDir.deleteRecursively()
             }
         } catch (e: Exception) {
-            request.outputFile.delete()
-            File(request.outputFile.parentFile, request.outputFile.name + ".partial").delete()
-            fail(request, SplitError.EncoderError, e.message ?: e.toString())
+            SplitOutput.failure(request.trackIndex, request.trackNumber, e)
         }
     }
 
@@ -226,42 +254,9 @@ class FlacHybridSplitter(
     }
 
     /**
-     * Re-encode a short edge range by first remuxing only the covering frame(s)
-     * into a tiny FLAC, then atrimming — avoids decoding the whole album for each edge.
+     * Frame(s) covering [range] — the tiny window passed to ffmpeg so atrim does not decode
+     * the whole album for an edge fragment.
      */
-    private fun reencodeEdge(
-        sourceFlac: File,
-        request: TrackRequest,
-        range: SampleRange,
-        output: File,
-        index: FlacFrameIndex.Index,
-    ): SplitOutcome {
-        val window = coveringFrames(index, range)
-            ?: return reencoder.splitLossless(
-                sourceFlac,
-                FfmpegFlacSplitter.TrackRequest(
-                    trackIndex = request.trackIndex,
-                    trackNumber = request.trackNumber,
-                    range = range,
-                    outputFile = output,
-                    sampleRate = request.sampleRate,
-                    metadata = emptyMap(),
-                ),
-            )
-        return reencoder.splitLossless(
-            sourceFlac,
-            FfmpegFlacSplitter.TrackRequest(
-                trackIndex = request.trackIndex,
-                trackNumber = request.trackNumber,
-                range = range,
-                outputFile = output,
-                sampleRate = request.sampleRate,
-                metadata = emptyMap(),
-            ),
-            sourceWindow = window,
-        )
-    }
-
     private fun coveringFrames(
         index: FlacFrameIndex.Index,
         range: SampleRange,

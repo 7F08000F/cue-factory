@@ -1,5 +1,6 @@
 package com.cuefactory.core.audio
 
+import com.cuefactory.core.model.FileConflictPolicy
 import com.cuefactory.core.model.SampleRange
 import com.cuefactory.core.model.SplitError
 import com.cuefactory.core.model.SplitMethod
@@ -24,6 +25,8 @@ class FlacFrameCopySplitter(
         val outputFile: File,
         val sampleRate: Int,
         val metadata: Map<String, String> = emptyMap(),
+        val conflictPolicy: FileConflictPolicy = FileConflictPolicy.Skip,
+        val cancelled: () -> Boolean = { false },
     )
 
     fun split(
@@ -31,10 +34,22 @@ class FlacFrameCopySplitter(
         request: TrackRequest,
         prebuiltIndex: FlacFrameIndex.Index? = null,
     ): SplitOutcome {
+        if (!sourceFlac.isFile) return fail(request, SplitError.IoError, "Source missing: ${sourceFlac.path}")
+        if (request.range.lengthSamples <= 0L) return fail(request, SplitError.InvalidRange, "empty range")
+        return SplitOutput.write(sourceFlac, request.outputFile, request.conflictPolicy,
+            request.cancelled, request.trackIndex, request.trackNumber) { staged ->
+            encode(sourceFlac, request.copy(outputFile = staged, conflictPolicy = FileConflictPolicy.Overwrite), prebuiltIndex)
+        }
+    }
+
+    private fun encode(
+        sourceFlac: File,
+        request: TrackRequest,
+        prebuiltIndex: FlacFrameIndex.Index? = null,
+    ): SplitOutcome {
         if (!sourceFlac.isFile) {
             return fail(request, SplitError.IoError, "Source missing: ${sourceFlac.path}")
         }
-        request.outputFile.parentFile?.mkdirs()
 
         return try {
             val index = prebuiltIndex ?: indexBuilder.build(sourceFlac)
@@ -48,8 +63,7 @@ class FlacFrameCopySplitter(
                 return fail(request, SplitError.InvalidRange, "Empty frame slice for non-empty range")
             }
 
-            val tmp = File(request.outputFile.parentFile, request.outputFile.name + ".partial")
-            if (tmp.exists()) tmp.delete()
+            val tmp = request.outputFile
 
             writeRemux(
                 source = sourceFlac,
@@ -61,7 +75,8 @@ class FlacFrameCopySplitter(
 
             // Validate STREAMINFO total samples without full decode.
             val written = FlacMetadataReader().read(tmp).streamInfo
-            if (written.totalSamples != request.range.lengthSamples) {
+            if (written.totalSamples != request.range.lengthSamples || written.sampleRate != index.streamInfo.sampleRate ||
+                written.channels != index.streamInfo.channels || written.bitsPerSample != index.streamInfo.bitsPerSample) {
                 tmp.delete()
                 return fail(
                     request,
@@ -70,11 +85,6 @@ class FlacFrameCopySplitter(
                 )
             }
 
-            if (request.outputFile.exists()) request.outputFile.delete()
-            if (!tmp.renameTo(request.outputFile)) {
-                tmp.copyTo(request.outputFile, overwrite = true)
-                tmp.delete()
-            }
 
             SplitOutcome.Success(
                 trackIndex = request.trackIndex,
@@ -85,9 +95,7 @@ class FlacFrameCopySplitter(
                 range = request.range,
             )
         } catch (e: Exception) {
-            request.outputFile.delete()
-            File(request.outputFile.parentFile, request.outputFile.name + ".partial").delete()
-            fail(request, SplitError.EncoderError, e.message ?: e.toString())
+            SplitOutput.failure(request.trackIndex, request.trackNumber, e)
         }
     }
 

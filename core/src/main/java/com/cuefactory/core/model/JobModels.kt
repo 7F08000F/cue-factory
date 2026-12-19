@@ -45,34 +45,3 @@ data class ConcurrencyConfig(
         val Performance = ConcurrencyConfig(jobParallelism = 1, workerThreads = 2)
     }
 }
-
-/**
- * Split policy on the hybrid-only branch.
- *
- * Only [Hybrid] is supported:
- * - frame-aligned → [SplitMethod.FrameCopy]
- * - unaligned → [SplitMethod.HybridBoundary]
- * - hybrid failure → full [SplitMethod.LosslessReencode]
- *
- * Legacy names [Auto]/[AlwaysReencode]/[FrameCopyOnly] remain as aliases so
- * older prefs/smoke extras still deserialize without crashing; they all map to
- * Hybrid behavior at runtime.
- */
-enum class SplitMode {
-    /** Sole supported policy on this branch (see class KDoc). */
-    Hybrid,
-
-    /** @deprecated Alias of [Hybrid] for prefs compatibility. */
-    Auto,
-
-    /** @deprecated Alias of [Hybrid] — full reencode-only is not offered on this branch. */
-    AlwaysReencode,
-
-    /** @deprecated Alias of [Hybrid] — pure FrameCopyOnly is not offered on this branch. */
-    FrameCopyOnly,
-
-    ;
-
-    /** Canonical policy used by the queue (always Hybrid on this branch). */
-    fun effective(): SplitMode = Hybrid
-}

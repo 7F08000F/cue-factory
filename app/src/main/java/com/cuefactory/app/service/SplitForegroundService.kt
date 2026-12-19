@@ -12,6 +12,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
+import com.cuefactory.app.JobUpdateWindow
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.cuefactory.app.AppContainer
@@ -31,6 +33,14 @@ import com.cuefactory.core.model.SplitJob
 class SplitForegroundService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var stopIfIdlePosted = false
+    private val notificationWindow = JobUpdateWindow()
+    private val notificationFlush = Runnable { publishNotification() }
+
+    private fun publishNotification() {
+        val jobs = notificationWindow.flush(SystemClock.uptimeMillis()) ?: return
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIFICATION_ID, buildNotification(jobs))
+    }
 
     private val stopIfIdle = Runnable {
         stopIfIdlePosted = false
@@ -47,8 +57,13 @@ class SplitForegroundService : Service() {
             scheduleStopIfIdle()
         } else {
             cancelStopIfIdle()
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.notify(NOTIFICATION_ID, buildNotification(jobs))
+        }
+        val delay = notificationWindow.offer(jobs, SystemClock.uptimeMillis())
+        mainHandler.removeCallbacks(notificationFlush)
+        when (delay) {
+            null -> Unit
+            0L -> publishNotification()
+            else -> mainHandler.postDelayed(notificationFlush, delay)
         }
     }
 
@@ -82,6 +97,7 @@ class SplitForegroundService : Service() {
 
     override fun onDestroy() {
         cancelStopIfIdle()
+        mainHandler.removeCallbacks(notificationFlush)
         AppContainer.get(this).removeJobListener(listener)
         super.onDestroy()
     }

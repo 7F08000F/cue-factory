@@ -1,5 +1,6 @@
 package com.cuefactory.core.audio
 
+import com.cuefactory.core.model.FileConflictPolicy
 import com.cuefactory.core.model.AlbumSplitResult
 import com.cuefactory.core.model.MatchedAlbum
 import com.cuefactory.core.model.SplitError
@@ -8,17 +9,20 @@ import com.cuefactory.core.model.SplitOutcome
 import com.cuefactory.core.model.TrackNameContext
 import com.cuefactory.core.output.TemplateRenderer
 import java.io.File
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Orchestrates planning + per-track split for one album.
  *
- * Best-practice flow (Auto / hybrid enabled):
+ * Sole strategy: Hybrid (there is no user-selectable split mode).
  * 1. Build frame index once (needed for FrameCopy + HybridBoundary)
  * 2. Plan: aligned → FrameCopy; unaligned → HybridBoundary; else reencode
- * 3. Execute; hybrid failures fall back to full LosslessReencode when allowed
+ * 3. Execute; encoder failures may fall back internally to full LosslessReencode
  */
 class AlbumSplitCoordinator(
     private val metadataReader: FlacMetadataReader = FlacMetadataReader(),
@@ -38,18 +42,6 @@ class AlbumSplitCoordinator(
         val directoryTemplate: String = "{album_artist}/{album}",
         val fileNameTemplate: String = "{track:02d}. {title}",
         val workerThreads: Int = 2,
-        /** When false, unaligned tracks fail (FrameCopyOnly). */
-        val allowReencode: Boolean = true,
-        /**
-         * When false (AlwaysReencode), skip index / FrameCopy / Hybrid and
-         * always full-range lossless re-encode.
-         */
-        val preferFrameCopy: Boolean = true,
-        /**
-         * When true (Auto default), unaligned tracks use HybridBoundary.
-         * When false with allowReencode, unaligned tracks use full LosslessReencode.
-         */
-        val allowHybrid: Boolean = true,
         val cancelled: AtomicBoolean = AtomicBoolean(false),
         val onTrackDone: ((SplitOutcome) -> Unit)? = null,
         /**
@@ -59,50 +51,46 @@ class AlbumSplitCoordinator(
          */
         val onPhase: ((message: String, progressHint: Float) -> Unit)? = null,
         val onTrackStart: ((trackNumber: Int, method: SplitMethod) -> Unit)? = null,
+        val conflictPolicy: FileConflictPolicy = FileConflictPolicy.Skip,
     )
 
     fun split(request: Request): AlbumSplitResult {
+        if (request.cancelled.get()) return cancelledResult(request)
         val source = File(request.album.audio.path)
         request.onPhase?.invoke("读取元数据…", 0.01f)
+        if (request.cancelled.get()) return cancelledResult(request)
         val meta = metadataReader.read(source)
-
-        if (!request.preferFrameCopy) {
-            request.onPhase?.invoke("规划整轨重编码…", 0.03f)
-            val forced = planner.plan(
-                sheet = request.album.sheet,
-                streamInfo = meta.streamInfo,
-                allowReencode = true,
-                allowHybrid = false,
-                frameIndex = null,
-            ).let { plan ->
-                plan.copy(
-                    tracks = plan.tracks.map { t ->
-                        t.copy(
-                            method = SplitMethod.LosslessReencode,
-                            rejection = null,
-                            note = "settings: always lossless re-encode",
-                        )
-                    },
-                    indexVerified = false,
-                )
+        if (request.cancelled.get()) return cancelledResult(request)
+        val ranges = try {
+            TrackRangeCalculator.ranges(request.album.sheet, meta.streamInfo.totalSamples, meta.streamInfo.sampleRate)
+        } catch (e: IllegalArgumentException) {
+            val tracks = request.album.sheet.allTracks.map { it.number }
+            val failures = tracks.ifEmpty { listOf(null) }.mapIndexed { index, number ->
+                SplitOutcome.Failure(index, number, SplitError.InvalidRange, e.message ?: "Invalid CUE ranges")
             }
-            return runTracks(request, source, forced, frameIndex = null)
+            failures.forEach { request.onTrackDone?.invoke(it) }
+            return AlbumSplitResult(request.album, failures)
         }
 
         // Index once: required for verified FrameCopy and for Hybrid interior copy.
         // This is often the long prep phase on multi-hundred-MB albums.
         val indexT0 = System.currentTimeMillis()
         request.onPhase?.invoke("建立帧索引…", 0.02f)
-        val frameIndex = runCatching {
-            frameIndexBuilder.build(source) { scanned, total ->
+        if (request.cancelled.get()) return cancelledResult(request)
+        val frameIndex = try {
+            frameIndexBuilder.build(source, cancelled = request.cancelled::get) { scanned, total ->
                 if (total <= 0L) return@build
-                // Map 0..100% of file scan into prep progress 2%..6%.
                 val frac = (scanned.toDouble() / total.toDouble()).coerceIn(0.0, 1.0)
                 val pct = (frac * 100).toInt()
                 val hint = (0.02f + 0.04f * frac.toFloat()).coerceIn(0.02f, 0.06f)
                 request.onPhase?.invoke("建立帧索引 $pct%…", hint)
             }
-        }.getOrNull()
+        } catch (_: CancellationException) {
+            return cancelledResult(request)
+        } catch (_: Exception) {
+            null
+        }
+        if (request.cancelled.get()) return cancelledResult(request)
         val indexMs = System.currentTimeMillis() - indexT0
         if (frameIndex != null) {
             request.onPhase?.invoke(
@@ -113,68 +101,25 @@ class AlbumSplitCoordinator(
             request.onPhase?.invoke("帧索引失败，将回退整轨重编码…", 0.04f)
         }
 
+        if (request.cancelled.get()) return cancelledResult(request)
         request.onPhase?.invoke("规划切分方式…", 0.07f)
-        val plan = if (frameIndex != null) {
-            planner.plan(
-                sheet = request.album.sheet,
-                streamInfo = meta.streamInfo,
-                allowReencode = request.allowReencode,
-                allowHybrid = request.allowHybrid && request.allowReencode,
-                frameIndex = frameIndex,
-            )
-        } else {
-            val heuristic = planner.plan(
-                sheet = request.album.sheet,
-                streamInfo = meta.streamInfo,
-                allowReencode = request.allowReencode,
-                allowHybrid = false, // no index → cannot hybrid safely
-                frameIndex = null,
-            )
-            if (request.allowReencode) {
-                heuristic.copy(
-                    tracks = heuristic.tracks.map { t ->
-                        when {
-                            t.method == SplitMethod.FrameCopy && t.rejection == null -> t.copy(
-                                method = SplitMethod.LosslessReencode,
-                                note = "frame index unavailable; demoted to lossless re-encode",
-                            )
-                            t.method == SplitMethod.HybridBoundary -> t.copy(
-                                method = SplitMethod.LosslessReencode,
-                                note = "frame index unavailable; demoted to lossless re-encode",
-                            )
-                            else -> t
-                        }
-                    },
-                    indexVerified = false,
-                )
-            } else {
-                heuristic.copy(
-                    tracks = heuristic.tracks.map { t ->
-                        if (t.rejection == null && t.method != SplitMethod.FrameCopy) {
-                            t.copy(
-                                rejection = SplitError.UnsafeFrameBoundary,
-                                note = "frame index unavailable and re-encode disabled",
-                            )
-                        } else if (t.method == SplitMethod.FrameCopy && t.rejection == null) {
-                            // Still need index for verified copy; fail closed.
-                            t.copy(
-                                rejection = SplitError.UnsafeFrameBoundary,
-                                note = "frame index unavailable for FrameCopy",
-                            )
-                        } else {
-                            t
-                        }
-                    },
-                )
-            }
-        }
+        if (request.cancelled.get()) return cancelledResult(request)
+        val plan = planner.plan(ranges, meta.streamInfo, frameIndex)
 
         val methodSummary = plan.tracks.groupingBy { it.method }.eachCount()
             .entries.joinToString(" ") { "${it.key.shortLabel()}=${it.value}" }
         request.onPhase?.invoke("开始切分 · $methodSummary", 0.08f)
+        if (request.cancelled.get()) return cancelledResult(request)
 
         return runTracks(request, source, plan, frameIndex)
     }
+
+    private fun cancelledResult(request: Request): AlbumSplitResult = AlbumSplitResult(
+        request.album,
+        request.album.sheet.allTracks.mapIndexed { index, track ->
+            SplitOutcome.Failure(index, track.number, SplitError.Cancelled, "cancelled")
+        },
+    )
 
     private fun SplitMethod.shortLabel(): String = when (this) {
         SplitMethod.FrameCopy -> "FrameCopy"
@@ -239,6 +184,9 @@ class AlbumSplitCoordinator(
                         ctx,
                     )
                     val outFile = File(request.outputRoot, relative)
+                    require(outFile.canonicalFile.toPath().startsWith(request.outputRoot.canonicalFile.toPath())) {
+                        "Output path escapes output root"
+                    }
                     // Vorbis / player-friendly keys. ALBUMARTIST (no underscore) is the de-facto
                     // standard; album_artist is also passed for ffmpeg -metadata mapping.
                     val albumArtist = sheet.performer.orEmpty()
@@ -269,6 +217,7 @@ class AlbumSplitCoordinator(
                     val elapsed = System.currentTimeMillis() - t0
                     val reported = when (outcome) {
                         is SplitOutcome.Success -> outcome
+                        is SplitOutcome.Skipped -> outcome
                         is SplitOutcome.Failure -> outcome.copy(
                             message = "${outcome.message} (${elapsed}ms)",
                         )
@@ -277,9 +226,41 @@ class AlbumSplitCoordinator(
                     request.onTrackDone?.invoke(reported)
                 }
             }
-            futures.forEach { it.get() }
+            futures.forEachIndexed { index, future ->
+                try {
+                    future.get()
+                } catch (e: ExecutionException) {
+                    val cause = e.cause ?: e
+                    val failure = SplitOutcome.Failure(
+                        index, plan.tracks[index].trackNumber, SplitError.Unknown,
+                        cause.message ?: cause.toString(),
+                    )
+                    val recorded = synchronized(outcomes) {
+                        if (outcomes[index] != null) false else {
+                            outcomes[index] = failure
+                            true
+                        }
+                    }
+                    if (recorded) request.onTrackDone?.invoke(failure)
+                }
+            }
+        } catch (e: InterruptedException) {
+            request.cancelled.set(true)
+            Thread.currentThread().interrupt()
+            throw e
         } finally {
-            pool.shutdownNow()
+            // Even an interrupted caller cannot make the job terminal while track workers still own staging files.
+            pool.shutdown()
+            var interrupted = Thread.interrupted()
+            while (!pool.isTerminated) {
+                try {
+                    pool.awaitTermination(1, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                    request.cancelled.set(true)
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt()
         }
 
         return AlbumSplitResult(
@@ -313,6 +294,8 @@ class AlbumSplitCoordinator(
                 outputFile = outFile,
                 sampleRate = plan.sampleRate,
                 metadata = tags,
+                conflictPolicy = request.conflictPolicy,
+                cancelled = { request.cancelled.get() },
             ),
         )
 
@@ -320,13 +303,7 @@ class AlbumSplitCoordinator(
             SplitMethod.LosslessReencode -> reencode()
             SplitMethod.FrameCopy -> {
                 if (frameIndex == null) {
-                    if (request.allowReencode) reencode()
-                    else SplitOutcome.Failure(
-                        trackIndex = track.trackIndex,
-                        trackNumber = track.trackNumber,
-                        reason = SplitError.UnsafeFrameBoundary,
-                        message = "Frame index unavailable for FrameCopy",
-                    )
+                    reencode()
                 } else {
                     frameCopySplitter.split(
                         sourceFlac = source,
@@ -337,6 +314,8 @@ class AlbumSplitCoordinator(
                             outputFile = outFile,
                             sampleRate = plan.sampleRate,
                             metadata = tags,
+                            conflictPolicy = request.conflictPolicy,
+                            cancelled = { request.cancelled.get() },
                         ),
                         prebuiltIndex = frameIndex,
                     )
@@ -344,13 +323,7 @@ class AlbumSplitCoordinator(
             }
             SplitMethod.HybridBoundary -> {
                 if (frameIndex == null) {
-                    if (request.allowReencode) reencode()
-                    else SplitOutcome.Failure(
-                        trackIndex = track.trackIndex,
-                        trackNumber = track.trackNumber,
-                        reason = SplitError.UnsafeFrameBoundary,
-                        message = "Frame index unavailable for Hybrid",
-                    )
+                    reencode()
                 } else {
                     val hybrid = hybridSplitter.split(
                         sourceFlac = source,
@@ -361,12 +334,16 @@ class AlbumSplitCoordinator(
                             outputFile = outFile,
                             sampleRate = plan.sampleRate,
                             metadata = tags,
+                            conflictPolicy = request.conflictPolicy,
+                            cancelled = { request.cancelled.get() },
                         ),
                         prebuiltIndex = frameIndex,
                     )
-                    if (hybrid is SplitOutcome.Failure && request.allowReencode) {
-                        // Exact fallback — never leave a bad partial as success.
-                        outFile.delete()
+                    if (hybrid is SplitOutcome.Failure &&
+                        hybrid.reason != SplitError.Cancelled && hybrid.reason != SplitError.IoError &&
+                        !request.cancelled.get() && !Thread.currentThread().isInterrupted
+                    ) {
+                        // Each attempt owns its staging file; never delete the destination on fallback.
                         reencode()
                     } else {
                         hybrid

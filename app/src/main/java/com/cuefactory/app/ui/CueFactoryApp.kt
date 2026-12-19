@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import com.cuefactory.core.cue.CharsetProbe
+import com.cuefactory.core.model.FileConflictPolicy
 import com.cuefactory.core.model.ConcurrencyConfig
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -70,6 +71,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -80,7 +84,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cuefactory.app.CueFactoryViewModel
-import com.cuefactory.app.UiState
+import com.cuefactory.app.ScanUiState
+import com.cuefactory.app.SettingsUiState
 import com.cuefactory.core.model.AmbiguousMatch
 import com.cuefactory.core.model.JobState
 import com.cuefactory.core.model.MatchedAlbum
@@ -138,7 +143,8 @@ fun CueFactoryApp(
     viewModel: CueFactoryViewModel,
     onRequestAllFilesAccess: () -> Unit = {},
 ) {
-    val state by viewModel.state.collectAsStateWithLifecycle()
+    val state by viewModel.shellState.collectAsStateWithLifecycle()
+    val screens = rememberSaveableStateHolder()
     val snackbar = remember { SnackbarHostState() }
 
     LaunchedEffect(state.statusMessage) {
@@ -178,9 +184,7 @@ fun CueFactoryApp(
                     onClick = { viewModel.setTab(1) },
                     icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = null) },
                     label = {
-                        val active = state.jobs.count {
-                            it.state == JobState.Running || it.state == JobState.Pending
-                        }
+                        val active = state.activeJobs
                         Text(if (active > 0) "队列($active)" else "队列")
                     },
                 )
@@ -199,19 +203,39 @@ fun CueFactoryApp(
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            when (state.activeTab) {
-                0 -> ScanMatchTab(state, viewModel, onRequestAllFilesAccess)
-                1 -> QueueTab(state, viewModel)
-                else -> SettingsTab(state, viewModel, onRequestAllFilesAccess)
+            screens.SaveableStateProvider(state.activeTab) {
+                when (state.activeTab) {
+                    0 -> ScanRoute(viewModel, onRequestAllFilesAccess)
+                    1 -> QueueRoute(viewModel)
+                    else -> SettingsRoute(viewModel, onRequestAllFilesAccess)
+                }
             }
         }
     }
 }
 
+@Composable
+private fun ScanRoute(viewModel: CueFactoryViewModel, onRequestAllFilesAccess: () -> Unit) {
+    val state by viewModel.scanState.collectAsStateWithLifecycle()
+    ScanMatchTab(state, viewModel, onRequestAllFilesAccess)
+}
+
+@Composable
+private fun QueueRoute(viewModel: CueFactoryViewModel) {
+    val jobs by viewModel.jobsState.collectAsStateWithLifecycle()
+    QueueTab(jobs, viewModel)
+}
+
+@Composable
+private fun SettingsRoute(viewModel: CueFactoryViewModel, onRequestAllFilesAccess: () -> Unit) {
+    val state by viewModel.settingsState.collectAsStateWithLifecycle()
+    SettingsTab(state, viewModel, onRequestAllFilesAccess)
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ScanMatchTab(
-    state: UiState,
+    state: ScanUiState,
     viewModel: CueFactoryViewModel,
     onRequestAllFilesAccess: () -> Unit,
 ) {
@@ -300,14 +324,14 @@ private fun ScanMatchTab(
             ) { Text("取消") }
             Button(
                 onClick = viewModel::enqueueSelected,
-                enabled = state.selectedMatchedPaths.isNotEmpty() && !state.scanning,
+                enabled = state.selectedMatchedPaths.isNotEmpty() && !state.scanning && !state.preparingJobs,
                 modifier = Modifier
                     .weight(1.2f)
                     .height(48.dp),
             ) {
                 Icon(Icons.Default.PlayArrow, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("切分(${state.selectedMatchedPaths.size})")
+                Text(if (state.preparingJobs) "准备中…" else "切分(${state.selectedMatchedPaths.size})")
             }
         }
 
@@ -338,7 +362,7 @@ private fun ScanMatchTab(
         ) {
             CharsetProbe.uiChoices.take(8).forEach { (value, label) ->
                 FilterChip(
-                    selected = state.settings.cueCharset == value,
+                    selected = state.cueCharset == value,
                     onClick = { viewModel.setGlobalCharset(value) },
                     label = { Text(label) },
                 )
@@ -355,6 +379,7 @@ private fun ScanMatchTab(
 
         // Primary interaction surface — takes remaining height
         LazyColumn(
+            state = rememberLazyListState(),
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
@@ -362,18 +387,28 @@ private fun ScanMatchTab(
             contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp),
         ) {
             if (state.matched.isEmpty() && state.ambiguous.isEmpty() && state.unmatched.isEmpty() && !state.scanning) {
-                item {
+                item(key = "empty", contentType = "hint") {
                     EmptyHint("扫描后在此勾选专辑。列表区域已加大，便于多选操作。歧义项需手动确认。")
                 }
             }
-            items(state.matched, key = { it.audio.path }) { album ->
+            if (state.scanErrors.isNotEmpty()) {
+                item(key = "errors", contentType = "heading") { Text("扫描问题 · ${state.scanErrors.size}", style = MaterialTheme.typography.titleSmall) }
+                itemsIndexed(state.scanErrors, key = { index, _ -> "error:$index" }, contentType = { _, _ -> "error" }) { _, error ->
+                    Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            }
+            items(state.matched, key = { "matched:${it.audio.path}" }, contentType = { "matched" }) { album ->
                 MatchedCard(
                     album = album,
                     selected = album.audio.path in state.selectedMatchedPaths,
                     onToggle = { viewModel.toggleMatched(album.audio.path) },
                 )
             }
-            itemsIndexed(state.ambiguous) { index, amb ->
+            itemsIndexed(
+                state.ambiguous,
+                key = { _, amb -> "amb:${amb.audioCandidates.map { it.path }.sorted()}:${amb.cueCandidates.map { it.path }.sorted()}" },
+                contentType = { _, _ -> "ambiguous" },
+            ) { index, amb ->
                 AmbiguousCard(
                     ambiguity = amb,
                     onConfirm = { audioPath, cuePath ->
@@ -381,7 +416,7 @@ private fun ScanMatchTab(
                     },
                 )
             }
-            items(state.unmatched, key = { it.audio.path }) { item ->
+            items(state.unmatched, key = { "unmatched:${it.audio.path}" }, contentType = { "unmatched" }) { item ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(
@@ -567,7 +602,7 @@ private fun AmbiguousCard(
 }
 
 @Composable
-private fun QueueTab(state: UiState, viewModel: CueFactoryViewModel) {
+private fun QueueTab(jobs: List<SplitJob>, viewModel: CueFactoryViewModel) {
     Column(
         Modifier
             .fillMaxSize()
@@ -581,15 +616,16 @@ private fun QueueTab(state: UiState, viewModel: CueFactoryViewModel) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(12.dp))
-        if (state.jobs.isEmpty()) {
+        if (jobs.isEmpty()) {
             EmptyHint("暂无任务。请在「扫描」页勾选匹配结果后加入队列。")
             return
         }
         LazyColumn(
+            state = rememberLazyListState(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 24.dp),
         ) {
-            items(state.jobs, key = { it.id }) { job ->
+            items(jobs, key = { it.id }, contentType = { "job" }) { job ->
                 JobCard(
                     job = job,
                     onCancel = { viewModel.cancelJob(job.id) },
@@ -662,7 +698,7 @@ private fun JobCard(
             }
             job.result?.let { result ->
                 Text(
-                    "成功 ${result.successes.size} · 失败 ${result.failures.size}",
+                    "写入 ${result.successes.size} · 跳过 ${result.skipped.size} · 失败 ${result.failures.size}",
                     style = MaterialTheme.typography.labelSmall,
                 )
             }
@@ -688,12 +724,12 @@ private fun JobCard(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsTab(
-    state: UiState,
+    state: SettingsUiState,
     viewModel: CueFactoryViewModel,
     onRequestAllFilesAccess: () -> Unit,
 ) {
     val s = state.settings
-    var focusField by remember { mutableStateOf("file") } // dir | file
+    var focusField by rememberSaveable { mutableStateOf("file") } // dir | file
 
     Column(
         Modifier
@@ -752,6 +788,27 @@ private fun SettingsTab(
                 label = { Text("Music/Split") },
             )
         }
+
+        Text("已有文件", style = MaterialTheme.typography.titleSmall)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FileConflictPolicy.entries.forEach { policy ->
+                FilterChip(
+                    selected = s.conflictPolicy == policy,
+                    onClick = { viewModel.updateSettings { it.copy(conflictPolicy = policy) } },
+                    label = { Text(when (policy) {
+                        FileConflictPolicy.Skip -> "跳过（默认）"
+                        FileConflictPolicy.Suffix -> "添加序号"
+                        FileConflictPolicy.Overwrite -> "覆盖"
+                    }) },
+                )
+            }
+        }
+        Text(
+            if (s.conflictPolicy == FileConflictPolicy.Overwrite)
+                "注意：校验成功后将替换同名文件。原始音频始终禁止覆盖。"
+            else "跳过不会验证已有文件；多碟专辑建议使用不同目录或添加序号。",
+            style = MaterialTheme.typography.bodySmall,
+        )
 
         Text("快捷方案", style = MaterialTheme.typography.titleSmall)
         FlowRow(
@@ -965,7 +1022,7 @@ private fun SettingsTab(
             },
         )
 
-        var showEngine by remember { mutableStateOf(false) }
+        var showEngine by rememberSaveable { mutableStateOf(false) }
         TextButton(onClick = { showEngine = !showEngine }) {
             Text(if (showEngine) "隐藏高级引擎设置" else "高级：ffmpeg 引擎（一般无需改）")
         }

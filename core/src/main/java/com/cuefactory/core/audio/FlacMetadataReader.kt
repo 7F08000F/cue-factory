@@ -147,7 +147,7 @@ class FlacMetadataReader {
     }
 
     private fun parseStreamInfo(payload: ByteArray): StreamInfo {
-        require(payload.size >= 18) { "STREAMINFO too short" }
+        require(payload.size == 34) { "STREAMINFO must contain exactly 34 bytes" }
         val minBlock = ((payload[0].toInt() and 0xff) shl 8) or (payload[1].toInt() and 0xff)
         val maxBlock = ((payload[2].toInt() and 0xff) shl 8) or (payload[3].toInt() and 0xff)
         val minFrame = if (payload.size >= 10) {

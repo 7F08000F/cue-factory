@@ -1,24 +1,47 @@
 package com.cuefactory.app
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import androidx.annotation.MainThread
 import com.cuefactory.app.audio.FfmpegBootstrap
 import com.cuefactory.app.settings.PrefsSettingsRepository
+import com.cuefactory.app.util.AppLog
 import com.cuefactory.core.audio.AlbumSplitCoordinator
 import com.cuefactory.core.audio.FfmpegFlacSplitter
 import com.cuefactory.core.audio.FlacFrameCopySplitter
 import com.cuefactory.core.audio.FlacHybridSplitter
 import com.cuefactory.core.job.SplitJobQueue
 import com.cuefactory.core.match.MatchEngine
+import com.cuefactory.core.model.SplitJob
 import com.cuefactory.core.scan.DirectoryScanner
 import com.cuefactory.core.settings.AppSettings
 import com.cuefactory.core.settings.SettingsRepository
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
     val settingsRepository: SettingsRepository = PrefsSettingsRepository(appContext)
 
-    private val jobListeners = CopyOnWriteArrayList<(List<com.cuefactory.core.model.SplitJob>) -> Unit>()
+    private val jobListeners = CopyOnWriteArrayList<(List<SplitJob>) -> Unit>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val jobUpdatePosted = AtomicBoolean()
+
+    private fun postJobUpdate() {
+        if (!jobUpdatePosted.compareAndSet(false, true)) return
+        mainHandler.post {
+            jobUpdatePosted.set(false)
+            val jobs = jobQueue.snapshot()
+            for (listener in jobListeners) {
+                try {
+                    listener(jobs)
+                } catch (e: Exception) {
+                    AppLog.e("Job listener failed: ${e.message}", e)
+                }
+            }
+        }
+    }
 
     @Volatile
     private var ffmpegReady: FfmpegBootstrap.Result? = null
@@ -42,7 +65,7 @@ class AppContainer(context: Context) {
             )
         },
         initialConcurrency = settingsRepository.get().concurrency,
-        listener = { jobs -> jobListeners.forEach { it(jobs) } },
+        listener = { postJobUpdate() },
     )
 
     val scanner = DirectoryScanner(probeEmbeddedCue = true)
@@ -60,12 +83,14 @@ class AppContainer(context: Context) {
         return boot
     }
 
-    fun addJobListener(listener: (List<com.cuefactory.core.model.SplitJob>) -> Unit) {
+    @MainThread
+    fun addJobListener(listener: (List<SplitJob>) -> Unit) {
         jobListeners += listener
-        listener(jobQueue.snapshot())
+        postJobUpdate()
     }
 
-    fun removeJobListener(listener: (List<com.cuefactory.core.model.SplitJob>) -> Unit) {
+    @MainThread
+    fun removeJobListener(listener: (List<SplitJob>) -> Unit) {
         jobListeners -= listener
     }
 

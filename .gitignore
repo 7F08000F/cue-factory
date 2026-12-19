@@ -46,6 +46,7 @@ core/testdata/
 **/src/test/
 **/src/androidTest/
 **/src/debug/
+TESTING.md
 
 # Optional local outputs (repo root only)
 /out/

@@ -1,6 +1,7 @@
 package com.cuefactory.core.match
 
 import com.cuefactory.core.cue.CueLoader
+import com.cuefactory.core.cue.SplitCueValidation
 import com.cuefactory.core.model.AmbiguousMatch
 import com.cuefactory.core.model.AudioSource
 import com.cuefactory.core.model.CueOrigin
@@ -12,22 +13,13 @@ import com.cuefactory.core.model.MatchRule
 import com.cuefactory.core.model.MatchedAlbum
 import com.cuefactory.core.model.UnmatchedAudio
 import java.io.File
+import java.io.IOException
 
-/**
- * Precise CUE↔audio matching. Never auto-picks among ambiguous candidates.
- *
- * Priority when multiple precise rules could apply for the same audio:
- * external (basename / FILE / unique pair) before embedded.
- */
+/** Matches external CUEs within their own directory, then uses embedded CUEs for remaining audio. */
 class MatchEngine(
     private val cueLoader: CueLoader = CueLoader(),
     private val charsetName: String? = null,
 ) {
-    /**
-     * @param audioSources scanned audio files
-     * @param externalCues external .cue files (origin should be [CueOrigin.External])
-     * @param embeddedByAudioPath map audio path → embedded cue source (vorbis/native)
-     */
     fun match(
         audioSources: List<AudioSource>,
         externalCues: List<CueSource>,
@@ -36,198 +28,155 @@ class MatchEngine(
         val matched = mutableListOf<MatchedAlbum>()
         val ambiguous = mutableListOf<AmbiguousMatch>()
         val unmatched = mutableListOf<UnmatchedAudio>()
-        val usedCuePaths = mutableSetOf<String>()
-        val usedAudioPaths = mutableSetOf<String>()
-
-        // Parse external cues once
-        val parsedExternal = externalCues.mapNotNull { cue ->
-            val sheet = loadSheet(cue) ?: return@mapNotNull null
-            ParsedCue(cue, sheet)
-        }
-
-        // --- Pass 1: basename (external only) ---
-        for (audio in audioSources) {
-            if (audio.path in usedAudioPaths) continue
-            val audioBase = basenameNoExt(audio.fileName)
-            val hits = parsedExternal.filter {
-                it.cue.path !in usedCuePaths &&
-                    basenameNoExt(it.cue.displayName).equals(audioBase, ignoreCase = true)
-            }
-            when {
-                hits.size == 1 -> {
-                    val hit = hits.single()
-                    matched += MatchedAlbum(audio, hit.cue, hit.sheet, MatchRule.Basename)
-                    usedAudioPaths += audio.path
-                    usedCuePaths += hit.cue.path
-                }
-                hits.size > 1 -> {
-                    ambiguous += AmbiguousMatch(
-                        audioCandidates = listOf(audio),
-                        cueCandidates = hits.map { it.cue },
-                        message = "Multiple external CUE files share basename with ${audio.fileName}",
-                    )
-                    usedAudioPaths += audio.path
-                    hits.forEach { usedCuePaths += it.cue.path }
+        val errors = mutableListOf<String>()
+        val usedAudio = mutableSetOf<String>()
+        val usedCue = mutableSetOf<String>()
+        val audios = audioSources.distinctBy { it.path }
+        val cuesByDir = externalCues.filter { it.origin == CueOrigin.External }.distinctBy { it.path }
+            .groupBy { normalizeDir(parentOf(it.path)) }
+        val parsedByDir = cuesByDir.mapValues { (_, cues) ->
+            cues.mapNotNull { cue ->
+                loadOrReport(cue, errors)?.let { sheet ->
+                    if (canUseNameFallback(sheet)) ParsedCue(cue, sheet) else {
+                        errors += "${cue.path}: FILE must refer to an audio filename in the same directory"
+                        null
+                    }
                 }
             }
         }
 
-        // --- Pass 2: FILE directive (external) ---
-        for (audio in audioSources) {
-            if (audio.path in usedAudioPaths) continue
-            val hits = parsedExternal.filter { parsed ->
-                parsed.cue.path !in usedCuePaths &&
-                    sameParent(audio.parentDir, parentOf(parsed.cue.path)) &&
-                    fileDirectiveMatches(parsed.sheet, audio.fileName)
-            }
-            when {
-                hits.size == 1 -> {
-                    val hit = hits.single()
-                    matched += MatchedAlbum(audio, hit.cue, hit.sheet, MatchRule.CueFileDirective)
-                    usedAudioPaths += audio.path
-                    usedCuePaths += hit.cue.path
-                }
-                hits.size > 1 -> {
-                    ambiguous += AmbiguousMatch(
-                        audioCandidates = listOf(audio),
-                        cueCandidates = hits.map { it.cue },
-                        message = "Multiple CUE FILE directives match ${audio.fileName}",
-                    )
-                    usedAudioPaths += audio.path
-                    hits.forEach { usedCuePaths += it.cue.path }
-                }
-            }
-        }
-
-        // --- Pass 3: unique pair in directory (1 audio + 1 unused external cue) ---
-        val audioByDir = audioSources
-            .filter { it.path !in usedAudioPaths }
-            .groupBy { normalizeDir(it.parentDir) }
-        val cueByDir = parsedExternal
-            .filter { it.cue.path !in usedCuePaths }
-            .groupBy { normalizeDir(parentOf(it.cue.path)) }
-
-        val dirs = (audioByDir.keys + cueByDir.keys).toSet()
-        for (dir in dirs) {
-            val audios = audioByDir[dir].orEmpty()
-            val cues = cueByDir[dir].orEmpty()
+        fun resolve(audios: List<AudioSource>, cues: List<ParsedCue>, rule: MatchRule, label: String) {
+            if (audios.isEmpty() || cues.isEmpty()) return
             if (audios.size == 1 && cues.size == 1) {
                 val a = audios.single()
                 val c = cues.single()
-                if (a.path in usedAudioPaths || c.cue.path in usedCuePaths) continue
-                matched += MatchedAlbum(a, c.cue, c.sheet, MatchRule.UniquePairInDirectory)
-                usedAudioPaths += a.path
-                usedCuePaths += c.cue.path
-            } else if (audios.isNotEmpty() && cues.isNotEmpty() &&
-                (audios.size > 1 || cues.size > 1)
-            ) {
-                // Only report if nothing was already matched from this set
-                val freeAudios = audios.filter { it.path !in usedAudioPaths }
-                val freeCues = cues.filter { it.cue.path !in usedCuePaths }
-                if (freeAudios.size >= 1 && freeCues.size >= 1 &&
-                    (freeAudios.size > 1 || freeCues.size > 1)
-                ) {
-                    ambiguous += AmbiguousMatch(
-                        audioCandidates = freeAudios,
-                        cueCandidates = freeCues.map { it.cue },
-                        message = "Ambiguous multi audio/CUE set in $dir",
-                    )
-                    freeAudios.forEach { usedAudioPaths += it.path }
-                    freeCues.forEach { usedCuePaths += it.cue.path }
-                }
+                matched += MatchedAlbum(a, c.source, c.sheet, rule)
+            } else {
+                ambiguous += AmbiguousMatch(audios, cues.map { it.source }, label)
+            }
+            audios.forEach { usedAudio += it.path }
+            cues.forEach { usedCue += it.source.path }
+        }
+
+        for ((dir, localAudio) in audios.groupBy { normalizeDir(it.parentDir) }) {
+            val localCues = parsedByDir[dir].orEmpty()
+            val byFileName = localAudio.groupBy { it.fileName.lowercase() }
+            val byStem = localAudio.groupBy { basenameNoExt(it.fileName).lowercase() }
+            // Reserve explicit local references before any weaker name-based heuristic.
+            val byDirective = localCues.groupBy { localFileName(it.sheet.files.single().name)?.lowercase() }
+            for ((fileName, candidates) in byFileName) {
+                val hits = byDirective[fileName].orEmpty()
+                val sameStem = candidates.size == 1 && hits.size == 1 &&
+                    basenameNoExt(hits.single().source.displayName).equals(basenameNoExt(candidates.single().fileName), ignoreCase = true)
+                resolve(candidates, hits, if (sameStem) MatchRule.Basename else MatchRule.CueFileDirective,
+                    "Multiple audio/CUE candidates for FILE $fileName in $dir")
+            }
+
+            val byCueStem = localCues.filter { it.source.path !in usedCue }
+                .groupBy { basenameNoExt(it.source.displayName).lowercase() }
+            for ((stem, hits) in byCueStem) {
+                resolve(byStem[stem].orEmpty().filter { it.path !in usedAudio }, hits, MatchRule.Basename,
+                    "Multiple audio/CUE candidates for basename $stem in $dir")
+            }
+
+            // Do not create a new 'unique' pair by removing stronger matches or broken CUEs.
+            val remainingAudio = localAudio.filter { it.path !in usedAudio }
+            val remainingCues = localCues.filter { it.source.path !in usedCue }
+            if (localAudio.size == 1 && cuesByDir[dir]?.size == 1) {
+                resolve(remainingAudio, remainingCues, MatchRule.UniquePairInDirectory, "")
+            } else if (remainingAudio.size > 1 || remainingCues.size > 1) {
+                resolve(remainingAudio, remainingCues, MatchRule.UniquePairInDirectory,
+                    "Ambiguous audio/CUE set in $dir")
             }
         }
 
-        // --- Pass 4: embedded CUE for remaining audio ---
-        for (audio in audioSources) {
-            if (audio.path in usedAudioPaths) continue
-            val embedded = embeddedByAudioPath[audio.path]
-            if (embedded == null) {
-                unmatched += UnmatchedAudio(audio, "No external or embedded CUE")
-                continue
+        for (audio in audios) {
+            if (audio.path in usedAudio) continue
+            val embedded = embeddedByAudioPath[audio.path]?.takeUnless { it.origin == CueOrigin.External }
+            val sheet = embedded?.let { loadOrReport(it, errors) }
+            if (embedded != null && sheet != null) {
+                matched += MatchedAlbum(audio, embedded, sheet, MatchRule.EmbeddedCue)
+            } else {
+                val reason = if (embedded == null) "No matching local or embedded CUE" else "Embedded CUE is unusable"
+                unmatched += UnmatchedAudio(audio, reason)
             }
-            val sheet = loadSheet(embedded)
-            if (sheet == null) {
-                unmatched += UnmatchedAudio(audio, "Embedded CUE failed to parse")
-                continue
-            }
-            matched += MatchedAlbum(audio, embedded, sheet, MatchRule.EmbeddedCue)
-            usedAudioPaths += audio.path
         }
-
-        return MatchReport(
-            matched = matched,
-            ambiguous = ambiguous,
-            unmatched = unmatched,
-        )
+        return MatchReport(matched, ambiguous, unmatched, errors)
     }
 
-    /**
-     * Confirm one pairing chosen by the user from an ambiguous set.
-     */
-    fun confirm(
-        audio: AudioSource,
-        cue: CueSource,
-        sheet: CueSheet? = null,
-    ): MatchedAlbum? {
-        val resolved = sheet ?: loadSheet(cue) ?: return null
-        return MatchedAlbum(audio, cue, resolved, MatchRule.UserConfirmed)
+    /** Manual confirmation does not bypass single-source validation. */
+    fun confirm(audio: AudioSource, cue: CueSource, sheet: CueSheet? = null): MatchedAlbum? = catchingInputFailure {
+        val resolved = sheet ?: loadSheet(cue)
+        SplitCueValidation.tracks(resolved)
+        MatchedAlbum(audio, cue, resolved, MatchRule.UserConfirmed)
     }
 
-    private fun loadSheet(cue: CueSource): CueSheet? {
-        // Prefer raw file bytes so charset auto-detect works (esp. Russian CP1251).
-        // preloadedText is only used when there is no readable path (embedded cue).
-        val file = File(cue.path)
-        val result = if (file.isFile && cue.preloadedText == null) {
-            cueLoader.load(file.readBytes(), charsetName = cue.charsetName ?: charsetName)
-        } else if (cue.preloadedText != null) {
-            // Embedded vorbis is UTF-8 by format; still allow override.
-            cueLoader.load(
-                cue.preloadedText!!.toByteArray(Charsets.UTF_8),
-                charsetName = cue.charsetName ?: "UTF-8",
-            )
-        } else if (file.isFile) {
-            // Have both path + preload: re-read bytes for accurate charset
-            cueLoader.load(file.readBytes(), charsetName = cue.charsetName ?: charsetName)
+    /** Charset overrides apply only to external bytes, never to already decoded embedded text. */
+    fun reparseWithCharset(album: MatchedAlbum, charsetName: String?): MatchedAlbum? = catchingInputFailure {
+        val cue = if (album.cue.origin == CueOrigin.External) album.cue.copy(charsetName = charsetName) else album.cue
+        album.copy(cue = cue, sheet = loadSheet(cue, charsetName))
+    }
+
+    private fun loadOrReport(cue: CueSource, errors: MutableList<String>): CueSheet? =
+        catchingInputFailure(onError = { errors += "${cue.path}: ${it.message ?: it.javaClass.simpleName}" }) { loadSheet(cue) }
+
+    private fun loadSheet(cue: CueSource, defaultCharset: String? = charsetName): CueSheet {
+        val result = if (cue.origin == CueOrigin.External) {
+            val file = File(cue.path)
+            require(file.isFile) { "External CUE is not a readable file" }
+            cueLoader.load(file.readBytes(), charsetName = cue.charsetName ?: defaultCharset).parse
         } else {
-            return null
+            val text = requireNotNull(cue.preloadedText) { "Embedded CUE text is unavailable" }
+            cueLoader.loadDecodedText(text, cue.charsetName ?: "UTF-8")
         }
-        return (result.parse as? CueParseResult.Success)?.sheet
+        val sheet = when (result) {
+            is CueParseResult.Success -> result.sheet
+            is CueParseResult.Failure -> {
+                val line = result.lineNumber?.let { "Line $it: " }.orEmpty()
+                throw IllegalArgumentException(line + result.message)
+            }
+        }
+        SplitCueValidation.tracks(sheet)
+        return sheet
     }
 
-    /** Re-parse a matched album with a different charset (null = auto). */
-    fun reparseWithCharset(album: MatchedAlbum, charsetName: String?): MatchedAlbum? {
-        val cue = album.cue.copy(charsetName = charsetName, preloadedText = null)
-        val sheet = loadSheet(cue) ?: return null
-        return album.copy(cue = cue.copy(preloadedText = album.cue.preloadedText), sheet = sheet)
-    }
+    private inline fun <T> catchingInputFailure(onError: (Exception) -> Unit = {}, block: () -> T): T? =
+        try {
+            block()
+        } catch (e: IOException) {
+            onError(e)
+            null
+        } catch (e: IllegalArgumentException) {
+            onError(e)
+            null
+        } catch (e: SecurityException) {
+            onError(e)
+            null
+        }
 
-    private data class ParsedCue(val cue: CueSource, val sheet: CueSheet)
+    private data class ParsedCue(val source: CueSource, val sheet: CueSheet)
 
     companion object {
-        fun basenameNoExt(name: String): String {
-            val base = name.substringAfterLast('/').substringAfterLast('\\')
-            val dot = base.lastIndexOf('.')
-            return if (dot > 0) base.substring(0, dot) else base
+        fun basenameNoExt(name: String): String = name.substringAfterLast('/').substringAfterLast('\\')
+            .let { base -> base.lastIndexOf('.').takeIf { it > 0 }?.let { base.substring(0, it) } ?: base }
+
+        fun fileDirectiveMatches(sheet: CueSheet, audioFileName: String): Boolean =
+            sheet.files.singleOrNull()?.name?.let(::localFileName)?.equals(audioFileName, ignoreCase = true) == true
+
+        fun sameParent(a: String, b: String): Boolean = normalizeDir(a) == normalizeDir(b)
+
+        fun parentOf(path: String): String = File(path).parent.orEmpty()
+
+        fun normalizeDir(dir: String): String = File(dir.ifEmpty { "." }).absoluteFile.normalize().path
+
+        private fun canUseNameFallback(sheet: CueSheet): Boolean = sheet.files.single().name.let {
+            it.isEmpty() || localFileName(it) != null
         }
 
-        fun fileDirectiveMatches(sheet: CueSheet, audioFileName: String): Boolean {
-            val audioBase = audioFileName.substringAfterLast('/').substringAfterLast('\\')
-            return sheet.files.any { file ->
-                val cueFile = file.name.substringAfterLast('/').substringAfterLast('\\')
-                cueFile.equals(audioBase, ignoreCase = true)
-            }
+        private fun localFileName(reference: String): String? {
+            var name = reference.replace('\\', '/')
+            while (name.startsWith("./")) name = name.removePrefix("./")
+            return name.takeUnless { it.isBlank() || it == "." || it == ".." || '/' in it || ':' in it }
         }
-
-        fun sameParent(a: String, b: String): Boolean =
-            normalizeDir(a) == normalizeDir(b)
-
-        fun parentOf(path: String): String {
-            val f = File(path)
-            return f.parent ?: ""
-        }
-
-        fun normalizeDir(dir: String): String =
-            dir.trimEnd('/', '\\').lowercase()
     }
 }

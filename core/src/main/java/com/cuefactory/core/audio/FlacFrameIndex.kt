@@ -5,6 +5,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
+import java.util.concurrent.CancellationException
 
 /**
  * Indexes FLAC audio frames without decoding PCM.
@@ -101,13 +102,18 @@ class FlacFrameIndex {
         val frames: List<Frame>,
     )
 
-    /**
-     * @param onProgress optional (bytesScanned, totalBytes) for UI; throttled by caller if needed.
-     */
+    /** @param onProgress optional (bytesScanned, totalBytes) for UI. */
     fun build(
         file: File,
         onProgress: ((bytesScanned: Long, totalBytes: Long) -> Unit)? = null,
+    ): Index = build(file, { false }, onProgress)
+
+    internal fun build(
+        file: File,
+        cancelled: () -> Boolean,
+        onProgress: ((bytesScanned: Long, totalBytes: Long) -> Unit)? = null,
     ): Index {
+        checkCancelled(cancelled)
         RandomAccessFile(file, "r").use { raf ->
             val channel = raf.channel
             val fileLen = channel.size()
@@ -137,6 +143,7 @@ class FlacFrameIndex {
             onProgress?.invoke(metaEnd, len)
 
             while (pos + MIN_FRAME_BYTES <= len) {
+                checkCancelled(cancelled)
                 val header = parseHeaderAt(map, pos)
                     ?: throw IllegalArgumentException("Invalid FLAC frame header at offset $pos")
                 val next = findFrameEnd(
@@ -146,6 +153,7 @@ class FlacFrameIndex {
                     fileLen = len,
                     minFrameSizeHint = minFrameHint,
                     maxFrameSizeHint = maxFrameHint,
+                    cancelled = cancelled,
                 ) ?: throw IllegalArgumentException("Cannot locate end of FLAC frame at offset $pos")
                 val length = (next - pos).toInt()
                 if (length < MIN_FRAME_BYTES) {
@@ -167,6 +175,7 @@ class FlacFrameIndex {
                 }
             }
             onProgress?.invoke(len, len)
+            checkCancelled(cancelled)
             if (pos != len) {
                 throw IllegalArgumentException("Trailing bytes after last FLAC frame: pos=$pos len=$len")
             }
@@ -373,6 +382,10 @@ class FlacFrameIndex {
      * STREAMINFO maxFrameSize caps the search window; if wrong, fall back to EOF.
      * min==max exact length is tried first when both are set.
      */
+    private fun checkCancelled(cancelled: () -> Boolean) {
+        if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException("cancelled")
+    }
+
     private fun findFrameEnd(
         map: ByteBuffer,
         frameStart: Long,
@@ -380,6 +393,7 @@ class FlacFrameIndex {
         fileLen: Long,
         minFrameSizeHint: Int,
         maxFrameSizeHint: Int,
+        cancelled: () -> Boolean,
     ): Long? {
         val minByHeader = frameStart + headerSize + 2
         if (minByHeader > fileLen) return null
@@ -416,6 +430,7 @@ class FlacFrameIndex {
             searchFrom = minEnd,
             searchToExclusive = maxEndExclusive,
             fileLen = len,
+            cancelled = cancelled,
         )
         if (found != null) return found
 
@@ -427,6 +442,7 @@ class FlacFrameIndex {
                 searchFrom = minEnd,
                 searchToExclusive = len,
                 fileLen = len,
+                cancelled = cancelled,
             )
         }
         return null
@@ -442,6 +458,7 @@ class FlacFrameIndex {
         searchFrom: Int,
         searchToExclusive: Int,
         fileLen: Int,
+        cancelled: () -> Boolean,
     ): Long? {
         if (searchFrom > searchToExclusive) return null
 
@@ -460,6 +477,7 @@ class FlacFrameIndex {
         var pos = searchFrom
 
         while (pos <= searchToExclusive) {
+            checkCancelled(cancelled)
             if (pos == fileLen || pos == searchToExclusive && searchToExclusive == fileLen) {
                 // EOF candidate
                 val target = fileLen - 2

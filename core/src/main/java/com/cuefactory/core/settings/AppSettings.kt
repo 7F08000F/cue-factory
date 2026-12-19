@@ -3,7 +3,6 @@ package com.cuefactory.core.settings
 import com.cuefactory.core.model.ConcurrencyConfig
 import com.cuefactory.core.model.FileConflictPolicy
 import com.cuefactory.core.model.OutputTemplate
-import com.cuefactory.core.model.SplitMode
 
 /**
  * User preferences. Persistence is app-layer; this is the pure model.
@@ -24,9 +23,4 @@ data class AppSettings(
     val ffmpegPath: String = "ffmpeg",
     /** Last used scan root path (absolute filesystem path). */
     val lastScanPath: String = "",
-    /**
-     * Split policy. On the hybrid-only branch this is always treated as
-     * [SplitMode.Hybrid] (legacy enum values are accepted but normalized).
-     */
-    val splitMode: SplitMode = SplitMode.Hybrid,
 )

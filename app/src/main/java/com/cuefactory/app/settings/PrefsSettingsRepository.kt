@@ -4,7 +4,6 @@ import android.content.Context
 import com.cuefactory.core.model.ConcurrencyConfig
 import com.cuefactory.core.model.FileConflictPolicy
 import com.cuefactory.core.model.OutputTemplate
-import com.cuefactory.core.model.SplitMode
 import com.cuefactory.core.settings.AppSettings
 import com.cuefactory.core.settings.SettingsRepository
 
@@ -38,20 +37,11 @@ class PrefsSettingsRepository(
             copyCoverArt = prefs.getBoolean(KEY_COVER, true),
             ffmpegPath = prefs.getString(KEY_FFMPEG, "ffmpeg") ?: "ffmpeg",
             lastScanPath = prefs.getString(KEY_SCAN, "") ?: "",
-            // hybrid-only branch: normalize any legacy stored value to Hybrid.
-            splitMode = runCatching {
-                SplitMode.valueOf(
-                    prefs.getString(KEY_SPLIT_MODE, SplitMode.Hybrid.name)
-                        ?: SplitMode.Hybrid.name,
-                ).effective()
-            }.getOrDefault(SplitMode.Hybrid),
         )
     }
 
     override fun update(transform: (AppSettings) -> AppSettings): AppSettings {
-        val next = transform(get()).let { s ->
-            s.copy(splitMode = s.splitMode.effective())
-        }
+        val next = transform(get())
         prefs.edit()
             .putString(KEY_OUTPUT, next.outputRootPath)
             .putString(KEY_DIR_TPL, next.outputTemplate.directoryTemplate)
@@ -63,7 +53,8 @@ class PrefsSettingsRepository(
             .putBoolean(KEY_COVER, next.copyCoverArt)
             .putString(KEY_FFMPEG, next.ffmpegPath)
             .putString(KEY_SCAN, next.lastScanPath)
-            .putString(KEY_SPLIT_MODE, SplitMode.Hybrid.name)
+            // Discard obsolete values without parsing them; Hybrid is the sole strategy.
+            .remove(KEY_SPLIT_MODE)
             .apply()
         return next
     }

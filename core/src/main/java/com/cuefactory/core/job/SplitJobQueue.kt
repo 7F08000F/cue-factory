@@ -3,41 +3,64 @@ package com.cuefactory.core.job
 import com.cuefactory.core.audio.AlbumSplitCoordinator
 import com.cuefactory.core.model.AlbumSplitResult
 import com.cuefactory.core.model.ConcurrencyConfig
+import com.cuefactory.core.model.FileConflictPolicy
 import com.cuefactory.core.model.JobState
 import com.cuefactory.core.model.MatchedAlbum
+import com.cuefactory.core.model.SplitError
 import com.cuefactory.core.model.SplitJob
-import com.cuefactory.core.model.SplitMode
+import com.cuefactory.core.model.SplitMethod
 import com.cuefactory.core.model.SplitOutcome
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
-import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
+import java.util.logging.Level
+import java.util.logging.Logger
 
-/**
- * In-memory multi-album split queue with adjustable job parallelism.
- */
+/** Process-local queue. Each pending or running attempt owns its cancellation token. */
 class SplitJobQueue(
     private val coordinatorFactory: () -> AlbumSplitCoordinator = { AlbumSplitCoordinator() },
     initialConcurrency: ConcurrencyConfig = ConcurrencyConfig.Balanced,
     private val listener: ((List<SplitJob>) -> Unit)? = null,
 ) {
-    private val concurrency = AtomicReference(initialConcurrency)
-    private val jobs = ConcurrentHashMap<String, SplitJob>()
-    private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
-    private val runningFutures = ConcurrentHashMap<String, Future<*>>()
     private val lock = Any()
-    private var pool = Executors.newFixedThreadPool(initialConcurrency.jobParallelism)
+    private var concurrency = initialConcurrency
+    private val jobs = mutableMapOf<String, SplitJob>()
+    private val attempts = mutableMapOf<String, Attempt>()
+    private var closed = false
+    private var notificationPending = false
+    private var publishing = false
+    private val pool = ThreadPoolExecutor(
+        initialConcurrency.jobParallelism, initialConcurrency.jobParallelism,
+        0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue(),
+    )
 
-    fun snapshot(): List<SplitJob> =
-        jobs.values.sortedBy { it.id }
+    private inner class Attempt(
+        val id: String,
+        val outputRoot: File,
+        val directoryTemplate: String,
+        val fileNameTemplate: String,
+        val conflictPolicy: FileConflictPolicy,
+    ) : Runnable {
+        val cancelled = AtomicBoolean(false)
+        override fun run() = runAttempt(this)
+    }
 
-    fun setConcurrency(config: ConcurrencyConfig) {
-        concurrency.set(config)
-        // Affects newly scheduled work; running jobs keep their workerThreads.
-        rebuildPoolIfIdle(config.jobParallelism)
+    fun snapshot(): List<SplitJob> = synchronized(lock) { snapshotLocked() }
+
+    fun setConcurrency(config: ConcurrencyConfig) = synchronized(lock) {
+        if (closed) return@synchronized
+        concurrency = config
+        val size = config.jobParallelism
+        if (size > pool.maximumPoolSize) {
+            pool.maximumPoolSize = size
+            pool.corePoolSize = size
+        } else {
+            pool.corePoolSize = size
+            pool.maximumPoolSize = size
+        }
     }
 
     fun enqueue(
@@ -45,204 +68,216 @@ class SplitJobQueue(
         outputRoot: File,
         directoryTemplate: String = "{album_artist}/{album}",
         fileNameTemplate: String = "{track:02d}. {title}",
-        splitMode: SplitMode = SplitMode.Hybrid,
+        conflictPolicy: FileConflictPolicy = FileConflictPolicy.Skip,
     ): String {
         val id = UUID.randomUUID().toString()
-        val job = SplitJob(
-            id = id,
-            album = album,
-            state = JobState.Pending,
-            totalTracks = album.sheet.trackCount,
-        )
-        jobs[id] = job
-        cancelFlags[id] = AtomicBoolean(false)
+        synchronized(lock) {
+            check(!closed) { "Split queue is closed" }
+            scheduleLocked(SplitJob(id, album), Attempt(id, outputRoot, directoryTemplate, fileNameTemplate, conflictPolicy))
+        }
         publish()
-        schedule(id, outputRoot, directoryTemplate, fileNameTemplate, splitMode)
         return id
     }
 
     fun cancel(jobId: String) {
-        cancelFlags[jobId]?.set(true)
-        update(jobId) { job ->
-            if (job.state == JobState.Running || job.state == JobState.Pending) {
-                job.copy(state = JobState.Cancelling, message = "cancelling…")
-            } else {
-                job
-            }
+        synchronized(lock) {
+            if (!cancelLocked(jobId)) return
         }
-        runningFutures[jobId]?.cancel(true)
+        publish()
     }
 
+    /** Returns whether a fresh attempt was queued. */
     fun retry(
         jobId: String,
         outputRoot: File,
         directoryTemplate: String = "{album_artist}/{album}",
         fileNameTemplate: String = "{track:02d}. {title}",
-        splitMode: SplitMode = SplitMode.Hybrid,
-    ) {
-        val existing = jobs[jobId] ?: return
-        if (existing.state != JobState.Failed &&
-            existing.state != JobState.Cancelled &&
-            existing.state != JobState.PartialSuccess
-        ) {
-            return
-        }
-        cancelFlags[jobId] = AtomicBoolean(false)
-        update(jobId) {
-            it.copy(
-                state = JobState.Pending,
-                progress = 0f,
-                completedTracks = 0,
-                message = "retry queued",
-                result = null,
-            )
-        }
-        schedule(jobId, outputRoot, directoryTemplate, fileNameTemplate, splitMode)
-    }
-
-    fun shutdown() {
-        pool.shutdownNow()
-    }
-
-    private fun schedule(
-        jobId: String,
-        outputRoot: File,
-        directoryTemplate: String,
-        fileNameTemplate: String,
-        splitMode: SplitMode,
-    ) {
-        val future = pool.submit {
-            val job = jobs[jobId] ?: return@submit
-            val flag = cancelFlags[jobId] ?: AtomicBoolean(false)
-            update(jobId) {
-                it.copy(state = JobState.Running, message = "准备中…", progress = 0f, completedTracks = 0)
-            }
-            try {
-                val coordinator = coordinatorFactory()
-                val cfg = concurrency.get()
-                // Product policy is Hybrid; legacy enum aliases are ignored at runtime.
-                val totalTracks = job.totalTracks.coerceAtLeast(1)
-                // Reserve ~8% of the bar for index/plan so UI is not stuck at 0%.
-                val prepWeight = 0.08f
-                val trackWeight = 1f - prepWeight
-
-                val result: AlbumSplitResult = coordinator.split(
-                    AlbumSplitCoordinator.Request(
-                        album = job.album,
-                        outputRoot = outputRoot,
-                        directoryTemplate = directoryTemplate,
-                        fileNameTemplate = fileNameTemplate,
-                        workerThreads = cfg.workerThreads,
-                        allowReencode = true,
-                        preferFrameCopy = true,
-                        allowHybrid = true,
-                        cancelled = flag,
-                        onPhase = { message, hint ->
-                            update(jobId) { current ->
-                                current.copy(
-                                    message = message,
-                                    progress = hint.coerceIn(0f, prepWeight),
-                                )
-                            }
-                        },
-                        onTrackStart = { trackNumber, method ->
-                            update(jobId) { current ->
-                                val methodLabel = when (method) {
-                                    com.cuefactory.core.model.SplitMethod.FrameCopy -> "FrameCopy"
-                                    com.cuefactory.core.model.SplitMethod.HybridBoundary -> "Hybrid"
-                                    com.cuefactory.core.model.SplitMethod.LosslessReencode -> "Reencode"
-                                }
-                                current.copy(
-                                    message = "正在切分轨 $trackNumber · $methodLabel",
-                                )
-                            }
-                        },
-                        onTrackDone = { outcome ->
-                            update(jobId) { current ->
-                                val done = current.completedTracks + 1
-                                val msg = when (outcome) {
-                                    is SplitOutcome.Success ->
-                                        "轨 ${outcome.trackNumber} 完成 · ${outcome.method.name}"
-                                    is SplitOutcome.Failure ->
-                                        "轨 ${outcome.trackNumber ?: "?"} 失败: ${outcome.message}"
-                                }
-                                current.copy(
-                                    completedTracks = done,
-                                    progress = prepWeight + trackWeight * done.toFloat() / totalTracks,
-                                    message = msg,
-                                )
-                            }
-                        },
-                    ),
-                )
-                val state = when {
-                    flag.get() && result.successes.isEmpty() -> JobState.Cancelled
-                    result.isFullSuccess -> JobState.Succeeded
-                    result.successes.isNotEmpty() -> JobState.PartialSuccess
-                    flag.get() -> JobState.Cancelled
-                    else -> JobState.Failed
-                }
-                val boundaryFails = result.failures.count {
-                    it.reason == com.cuefactory.core.model.SplitError.UnsafeFrameBoundary
-                }
-                val summary = buildString {
-                    append(result.successes.size).append('/').append(result.outcomes.size)
-                    append(" ok")
-                    if (result.failures.isNotEmpty()) {
-                        append(", ").append(result.failures.size).append(" fail")
-                    }
-                    if (boundaryFails > 0) {
-                        append(" (")
-                        append(boundaryFails)
-                        append(" 边界未对齐)")
-                    }
-                    append(" · Hybrid")
-                }
-                update(jobId) {
-                    it.copy(
-                        state = state,
-                        progress = if (state == JobState.Succeeded) 1f else it.progress,
-                        result = result,
-                        message = summary,
-                    )
-                }
-            } catch (e: Exception) {
-                update(jobId) {
-                    it.copy(
-                        state = if (flag.get()) JobState.Cancelled else JobState.Failed,
-                        message = e.message ?: e.toString(),
-                    )
-                }
-            } finally {
-                runningFutures.remove(jobId)
-            }
-        }
-        runningFutures[jobId] = future
-    }
-
-    private fun trackMessage(outcome: SplitOutcome): String = when (outcome) {
-        is SplitOutcome.Success -> "track ${outcome.trackNumber} ok"
-        is SplitOutcome.Failure -> "track ${outcome.trackNumber ?: "?"} fail: ${outcome.reason}"
-    }
-
-    private fun update(jobId: String, transform: (SplitJob) -> SplitJob) {
+        conflictPolicy: FileConflictPolicy = FileConflictPolicy.Skip,
+    ): Boolean {
         synchronized(lock) {
-            val cur = jobs[jobId] ?: return
-            jobs[jobId] = transform(cur)
+            if (closed) return false
+            val existing = jobs[jobId] ?: return false
+            if (existing.state !in RETRYABLE) return false
+            val job = SplitJob(jobId, existing.album, message = "等待重试…")
+            scheduleLocked(job, Attempt(jobId, outputRoot, directoryTemplate, fileNameTemplate, conflictPolicy))
+        }
+        publish()
+        return true
+    }
+
+    /** Close permanently without waiting for active attempts to finish cleaning up. */
+    fun shutdown() {
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+            attempts.keys.toList().forEach { cancelLocked(it) }
+            pool.shutdown()
         }
         publish()
     }
 
-    private fun publish() {
-        listener?.invoke(snapshot())
+    private fun scheduleLocked(job: SplitJob, attempt: Attempt) {
+        // Workers take the same lock before starting, so they cannot see a half-registered attempt.
+        pool.execute(attempt)
+        attempts[job.id] = attempt
+        putLocked(job)
     }
 
-    private fun rebuildPoolIfIdle(parallelism: Int) {
+    private fun cancelLocked(id: String): Boolean {
+        val attempt = attempts[id] ?: return false
+        val job = jobs.getValue(id)
+        return when (job.state) {
+            JobState.Pending -> {
+                attempt.cancelled.set(true)
+                attempts.remove(id)
+                pool.remove(attempt)
+                putLocked(job.copy(state = JobState.Cancelled, message = "已取消"))
+                true
+            }
+            JobState.Running -> {
+                attempt.cancelled.set(true)
+                putLocked(job.copy(state = JobState.Cancelling, message = "正在取消…"))
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun runAttempt(attempt: Attempt) {
+        val (job, workerThreads) = synchronized(lock) {
+            if (attempts[attempt.id] !== attempt) return
+            val job = jobs.getValue(attempt.id)
+            putLocked(job.copy(state = JobState.Running, message = "准备中…"))
+            job to concurrency.workerThreads
+        }
+        var result: AlbumSplitResult? = null
+        var failure: Exception? = null
+        try {
+            publish()
+            if (attempt.cancelled.get()) return
+            val totalTracks = job.totalTracks.coerceAtLeast(1)
+            val prepWeight = 0.08f
+            result = coordinatorFactory().split(AlbumSplitCoordinator.Request(
+                album = job.album,
+                outputRoot = attempt.outputRoot,
+                directoryTemplate = attempt.directoryTemplate,
+                fileNameTemplate = attempt.fileNameTemplate,
+                workerThreads = workerThreads,
+                conflictPolicy = attempt.conflictPolicy,
+                cancelled = attempt.cancelled,
+                onPhase = { message, hint ->
+                    updateRunning(attempt) {
+                        it.copy(message = message, progress = maxOf(it.progress, hint.coerceIn(0f, prepWeight)))
+                    }
+                },
+                onTrackStart = { number, method ->
+                    val label = when (method) {
+                        SplitMethod.FrameCopy -> "FrameCopy"
+                        SplitMethod.HybridBoundary -> "Hybrid"
+                        SplitMethod.LosslessReencode -> "Reencode"
+                    }
+                    updateRunning(attempt) { it.copy(message = "正在切分轨 $number · $label") }
+                },
+                onTrackDone = { outcome ->
+                    updateRunning(attempt) {
+                        val done = (it.completedTracks + 1).coerceAtMost(totalTracks)
+                        val message = when (outcome) {
+                            is SplitOutcome.Success -> "轨 ${outcome.trackNumber} 完成 · ${outcome.method.name}"
+                            is SplitOutcome.Skipped -> "轨 ${outcome.trackNumber} 已跳过：文件存在"
+                            is SplitOutcome.Failure -> "轨 ${outcome.trackNumber ?: "?"} 失败: ${outcome.message}"
+                        }
+                        it.copy(completedTracks = done, progress = prepWeight + (1f - prepWeight) * done / totalTracks, message = message)
+                    }
+                },
+            ))
+        } catch (e: Exception) {
+            failure = e
+        } finally {
+            finish(attempt, result, failure)
+        }
+    }
+
+    private fun finish(attempt: Attempt, result: AlbumSplitResult?, failure: Exception?) {
         synchronized(lock) {
-            if (runningFutures.isEmpty()) {
-                pool.shutdownNow()
-                pool = Executors.newFixedThreadPool(parallelism.coerceIn(1, 16))
+            if (attempts[attempt.id] !== attempt) return
+            val job = jobs.getValue(attempt.id)
+            val state = when {
+                result?.isComplete == true -> JobState.Succeeded
+                result?.successes?.isNotEmpty() == true -> JobState.PartialSuccess
+                attempt.cancelled.get() -> JobState.Cancelled
+                result?.skipped?.isNotEmpty() == true -> JobState.PartialSuccess
+                else -> JobState.Failed
+            }
+            // Retire this attempt before exposing a state from which retry can enqueue another one.
+            attempts.remove(attempt.id)
+            val processed = result?.outcomes?.count { it !is SplitOutcome.Failure || it.reason != SplitError.Cancelled }
+            putLocked(job.copy(
+                state = state,
+                progress = if (state == JobState.Succeeded) 1f else job.progress,
+                completedTracks = processed?.coerceAtMost(job.totalTracks) ?: job.completedTracks,
+                result = result,
+                message = when {
+                    state == JobState.Cancelled -> "已取消"
+                    result != null -> resultSummary(result)
+                    else -> failure?.message ?: "切分任务异常结束"
+                },
+            ))
+        }
+        publish()
+    }
+
+    private fun resultSummary(result: AlbumSplitResult): String = buildString {
+        append(result.successes.size).append('/').append(result.outcomes.size).append(" written")
+        if (result.skipped.isNotEmpty()) append(", ${result.skipped.size} skipped")
+        if (result.failures.isNotEmpty()) append(", ${result.failures.size} fail")
+        append(" · Hybrid")
+        result.failures.firstOrNull { it.reason == SplitError.InvalidRange }
+            ?.let { append(" · ").append(it.message) }
+    }
+
+    private fun updateRunning(attempt: Attempt, transform: (SplitJob) -> SplitJob) {
+        synchronized(lock) {
+            if (attempts[attempt.id] !== attempt) return
+            val job = jobs.getValue(attempt.id)
+            if (job.state != JobState.Running) return
+            putLocked(transform(job))
+        }
+        publish()
+    }
+
+    private fun snapshotLocked(): List<SplitJob> = jobs.values.sortedBy { it.id }
+
+    private fun putLocked(job: SplitJob) {
+        jobs[job.id] = job
+        if (listener != null) notificationPending = true
+    }
+
+    private fun publish() {
+        val observe = listener ?: return
+        synchronized(lock) {
+            if (publishing || !notificationPending) return
+            publishing = true
+        }
+        // Deliver in order outside the state lock. Slow or reentrant observers may skip intermediate progress.
+        while (true) {
+            val jobs = synchronized(lock) {
+                if (!notificationPending) {
+                    publishing = false
+                    return
+                }
+                notificationPending = false
+                snapshotLocked()
+            }
+            try {
+                observe(jobs)
+            } catch (e: Exception) {
+                LOGGER.log(Level.WARNING, "Split queue observer failed", e)
             }
         }
+    }
+
+    private companion object {
+        val RETRYABLE = setOf(JobState.Failed, JobState.Cancelled, JobState.PartialSuccess)
+        val LOGGER: Logger = Logger.getLogger(SplitJobQueue::class.java.name)
     }
 }

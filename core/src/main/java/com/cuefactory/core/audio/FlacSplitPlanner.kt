@@ -6,15 +6,9 @@ import com.cuefactory.core.model.SplitError
 import com.cuefactory.core.model.SplitMethod
 
 /**
- * Plans per-track split method.
- *
- * Best-practice policy (when [allowHybrid] is true, the product default):
- * - both ends on real frame boundaries → [SplitMethod.FrameCopy]
- * - otherwise → [SplitMethod.HybridBoundary] (partial edges re-encode, interior copy)
- * - hybrid disabled / reencode-only → [SplitMethod.LosslessReencode]
- *
- * Without [frameIndex], fixed-block streams use a cheap modulus pre-check;
- * variable-block streams never claim FrameCopy until an index proves boundaries.
+ * Plans internal work for the only supported strategy, Hybrid.
+ * Real aligned boundaries copy frames; unaligned boundaries reencode edges.
+ * An unavailable index requires an exact full-range fallback, never heuristic copying.
  */
 class FlacSplitPlanner {
 
@@ -46,65 +40,38 @@ class FlacSplitPlanner {
     fun plan(
         sheet: CueSheet,
         streamInfo: FlacMetadataReader.StreamInfo,
-        allowReencode: Boolean = true,
-        allowHybrid: Boolean = true,
         frameIndex: FlacFrameIndex.Index? = null,
+    ): Plan = plan(
+        TrackRangeCalculator.ranges(sheet, streamInfo.totalSamples, streamInfo.sampleRate), streamInfo, frameIndex,
+    )
+
+    internal fun plan(
+        ranges: List<TrackRangeCalculator.TrackRange>,
+        streamInfo: FlacMetadataReader.StreamInfo,
+        frameIndex: FlacFrameIndex.Index?,
     ): Plan {
-        val ranges = TrackRangeCalculator.ranges(
-            sheet = sheet,
-            totalSamples = streamInfo.totalSamples,
-            sampleRate = streamInfo.sampleRate,
-        )
         val fixed = streamInfo.minBlockSize
             .takeIf { it > 0 && it == streamInfo.maxBlockSize }
 
         val tracks = ranges.map { tr ->
-            val aligned = isAligned(
-                sampleStart = tr.range.startSample,
-                sampleEnd = tr.range.endSample,
-                fixedBlockSize = fixed,
-                totalSamples = streamInfo.totalSamples,
-                frameIndex = frameIndex,
-            )
-            when {
-                aligned -> PlannedTrack(
-                    trackIndex = tr.trackIndex,
-                    trackNumber = tr.track.number,
-                    title = tr.track.title,
-                    range = tr.range,
-                    method = SplitMethod.FrameCopy,
-                    note = if (frameIndex != null) {
-                        "frame-aligned (index verified)"
-                    } else {
-                        "frame-aligned (fixed-block heuristic)"
-                    },
-                )
-                allowHybrid && allowReencode -> PlannedTrack(
-                    trackIndex = tr.trackIndex,
-                    trackNumber = tr.track.number,
-                    title = tr.track.title,
-                    range = tr.range,
-                    method = SplitMethod.HybridBoundary,
-                    note = "unaligned; hybrid = edge re-encode + interior frame copy",
-                )
-                allowReencode -> PlannedTrack(
-                    trackIndex = tr.trackIndex,
-                    trackNumber = tr.track.number,
-                    title = tr.track.title,
-                    range = tr.range,
-                    method = SplitMethod.LosslessReencode,
-                    note = "CUE boundary not on FLAC frame edge; lossless re-encode",
-                )
-                else -> PlannedTrack(
-                    trackIndex = tr.trackIndex,
-                    trackNumber = tr.track.number,
-                    title = tr.track.title,
-                    range = tr.range,
-                    method = SplitMethod.FrameCopy,
-                    rejection = SplitError.UnsafeFrameBoundary,
-                    note = "unaligned and re-encode/hybrid disabled",
-                )
+            val method = when {
+                frameIndex == null -> SplitMethod.LosslessReencode
+                frameIndex.findBoundary(tr.range.startSample) != null &&
+                    frameIndex.findBoundary(tr.range.endSample) != null -> SplitMethod.FrameCopy
+                else -> SplitMethod.HybridBoundary
             }
+            PlannedTrack(
+                trackIndex = tr.trackIndex,
+                trackNumber = tr.track.number,
+                title = tr.track.title,
+                range = tr.range,
+                method = method,
+                note = when (method) {
+                    SplitMethod.FrameCopy -> "hybrid: aligned (index verified)"
+                    SplitMethod.HybridBoundary -> "hybrid: edge re-encode + interior frame copy"
+                    SplitMethod.LosslessReencode -> "hybrid fallback: frame index unavailable"
+                },
+            )
         }
 
         return Plan(
@@ -116,24 +83,4 @@ class FlacSplitPlanner {
         )
     }
 
-    private fun isAligned(
-        sampleStart: Long,
-        sampleEnd: Long,
-        fixedBlockSize: Int?,
-        totalSamples: Long,
-        frameIndex: FlacFrameIndex.Index?,
-    ): Boolean {
-        if (frameIndex != null) {
-            return frameIndex.findBoundary(sampleStart) != null &&
-                frameIndex.findBoundary(sampleEnd) != null
-        }
-        return isAlignedHeuristic(sampleStart, fixedBlockSize, totalSamples) &&
-            isAlignedHeuristic(sampleEnd, fixedBlockSize, totalSamples)
-    }
-
-    private fun isAlignedHeuristic(sample: Long, fixedBlockSize: Int?, totalSamples: Long): Boolean {
-        if (sample == 0L || sample == totalSamples) return true
-        if (fixedBlockSize == null || fixedBlockSize <= 0) return false
-        return sample % fixedBlockSize == 0L
-    }
 }
